@@ -1,6 +1,7 @@
 /*
  * =====================================================================
- * ESP32 Button Interrupt Example using Event Groups
+ * ESP32 Button Interrupt Example
+ * Event Groups + ISR Debounce
  * =====================================================================
  *
  * This example demonstrates:
@@ -9,9 +10,10 @@
  * 2. Internal pull-up resistor usage
  * 3. GPIO interrupt handling
  * 4. ISR (Interrupt Service Routine)
- * 5. Event Group usage
- * 6. ISR -> Task communication
- * 7. Software debounce
+ * 5. Event Group usage for ISR -> Task communication
+ * 6. Software debounce INSIDE ISR
+ * 7. Using xTaskGetTickCountFromISR()
+ * 8. Using xEventGroupSetBitsFromISR()
  *
  * =====================================================================
  * Hardware Connection
@@ -35,50 +37,170 @@
  *      GPIO_INTR_NEGEDGE
  *
  * =====================================================================
+ * What is an Event Group?
+ * =====================================================================
+ *
+ * An Event Group is a set of bits (flags) managed by FreeRTOS.
+ *
+ * Think of it as a register of events:
+ *
+ *      Bit 0 = Button Pressed
+ *      Bit 1 = WiFi Connected
+ *      Bit 2 = Sensor Data Ready
+ *      Bit 3 = UART Transmit Complete
+ *      ...up to 24 bits available
+ *
+ * Any task or ISR can SET a bit.
+ * Any task can WAIT for one or more bits.
+ *
+ * =====================================================================
  * Why Use Event Groups?
  * =====================================================================
  *
- * Event Groups are used when:
+ * Event Groups shine when:
  *
- *      - multiple events exist
- *      - multiple tasks wait for events
- *      - different event flags are needed
+ * 1. Multiple events need to be tracked simultaneously
  *
- * Event groups internally use bits.
+ *      Example:
+ *          System must wait until WiFi AND sensor are both ready.
+ *          xEventGroupWaitBits() can wait for BOTH bits at once.
  *
- * Example:
+ * 2. Multiple tasks wait for the same event
  *
- * Bit0 = Button Press
- * Bit1 = WiFi Connected
- * Bit2 = Sensor Ready
+ *      Example:
+ *          Both display_task and logger_task wait for sensor data.
+ *          One event bit wakes BOTH tasks simultaneously.
+ *          Queue or semaphore can only wake ONE task per signal.
  *
- * Very useful in complex RTOS systems.
+ * 3. Events need to be tracked without data transfer
+ *
+ *      Event groups carry no data — only signals.
+ *      If data transfer is needed, use Queue instead.
  *
  * =====================================================================
- * Why ISR Should Be Short?
+ * Event Groups vs Other IPC Mechanisms
  * =====================================================================
  *
- * ISR should execute very quickly.
+ * Queue:
+ *      Transfers data between tasks.
+ *      One sender, one receiver per item.
+ *      Buffers multiple items.
+ *      Best when: data must be passed alongside signal.
  *
- * ISR should NOT:
+ * Binary Semaphore:
+ *      Simple wake-up signal.
+ *      One sender, one receiver.
+ *      No data transfer.
+ *      Best when: one task signals one other task.
+ *
+ * Event Groups:
+ *      Multiple event flags in one object.
+ *      One sender can wake multiple tasks.
+ *      Can wait for ANY bit or ALL bits.
+ *      No data transfer.
+ *      Best when: multiple events, multiple waiters.
+ *
+ * Task Notification:
+ *      Fastest and lightest mechanism.
+ *      One sender, one specific task.
+ *      Small value can be passed.
+ *      Best when: simple one-to-one signaling.
+ *
+ * =====================================================================
+ * ISR Rule — What "Short" Actually Means
+ * =====================================================================
+ *
+ * Many beginners misunderstand:
+ *
+ *      "Keep ISR short"
+ *
+ * "Short" does NOT mean:
+ *      one line only.
+ *
+ * "Short" ACTUALLY means:
+ *      - no blocking
+ *      - no waiting
+ *      - no heavy computation
+ *
+ * A timestamp comparison is just a few CPU instructions.
+ * Completely safe inside ISR.
+ *
+ * NOT allowed in ISR:
+ *
+ *      - vTaskDelay()
  *      - printf()
  *      - malloc()
- *      - vTaskDelay()
- *      - heavy processing
+ *      - xSemaphoreTake() with delay
+ *      - xQueueReceive() with delay
+ *      - any blocking or waiting function
  *
- * Therefore ISR only sets an event bit.
+ * Allowed in ISR:
  *
- * The task performs actual processing.
+ *      - simple math and comparisons
+ *      - variable read/write
+ *      - timestamp checks
+ *      - xEventGroupSetBitsFromISR()
+ *      - xSemaphoreGiveFromISR()
+ *      - xQueueSendFromISR()
+ *      - vTaskNotifyGiveFromISR()
+ *      - return early
  *
  * =====================================================================
- * Debounce
+ * Debounce — Why Inside ISR?
  * =====================================================================
  *
  * Mechanical buttons bounce electrically.
  *
- * One physical press may generate multiple interrupts.
+ * One physical press may generate:
  *
- * We solve this using timestamp-based software debounce.
+ *      LOW HIGH LOW HIGH LOW
+ *
+ * within a few milliseconds.
+ *
+ * Option A — Debounce in Task (original buggy approach):
+ *
+ *      ISR fires 5 times (bounces)
+ *      Event bit set 5 times
+ *      Task wakes 5 times
+ *      Task filters 4, processes 1
+ *
+ *      Problem:
+ *          Unnecessary task wake-ups.
+ *          CPU wastes cycles processing bounces.
+ *
+ * Option B — Debounce in ISR (this example):
+ *
+ *      ISR fires 5 times (bounces)
+ *      ISR rejects 4 bounces immediately
+ *      Event bit set only 1 time
+ *      Task wakes only 1 time
+ *
+ *      Better:
+ *          Event group stays clean.
+ *          Task wakes only for valid presses.
+ *          Efficient CPU usage.
+ *
+ * =====================================================================
+ * Bug Fixed in This Version
+ * =====================================================================
+ *
+ * Original code had debounce check INSIDE the task.
+ *
+ * Problem:
+ *
+ *      Event group does not buffer multiple set operations.
+ *      If bit is already set and ISR sets it again,
+ *      it remains set — no additional wake-up occurs.
+ *
+ *      BUT if task clears the bit and bounces arrive
+ *      within the debounce window, the task still wakes
+ *      unnecessarily for each new bit set.
+ *
+ * Fix:
+ *
+ *      Debounce moved entirely into ISR using timestamp.
+ *      Bounces are rejected before event bit is ever set.
+ *      Task only wakes for confirmed valid presses.
  *
  */
 
@@ -101,11 +223,22 @@
 // =====================================================================
 
 /*
- * BIT0 represents button press event.
+ * BIT0 represents the button press event.
  *
- * Binary:
+ * BIT0 = (1 << 0) = 0x01
  *
- * 00000001
+ * Binary representation:
+ *
+ *      Bit7 Bit6 Bit5 Bit4 Bit3 Bit2 Bit1 Bit0
+ *        0    0    0    0    0    0    0    1
+ *
+ * Using BIT0 macro from FreeRTOS is cleaner than writing (1 << 0).
+ *
+ * In a larger system you would define more bits:
+ *
+ *      #define BUTTON_PRESS_BIT    BIT0
+ *      #define WIFI_CONNECTED_BIT  BIT1
+ *      #define SENSOR_READY_BIT    BIT2
  */
 #define BUTTON_PRESS_BIT    BIT0
 
@@ -114,10 +247,14 @@
 // =====================================================================
 
 /*
- * Event group handle.
+ * EventGroupHandle_t:
  *
- * ISR sets event bits.
- * Task waits for event bits.
+ * Handle to the created event group object.
+ *
+ * ISR uses this to set bits.
+ * Task uses this to wait for bits.
+ *
+ * Must be created before ISR or task uses it.
  */
 static EventGroupHandle_t button_event_group;
 
@@ -126,11 +263,24 @@ static EventGroupHandle_t button_event_group;
 // =====================================================================
 
 /*
- * Stores last valid button press time.
+ * Stores tick count of last accepted button interrupt.
  *
- * Used to ignore bouncing interrupts.
+ * Compared against current tick count in ISR.
+ *
+ * If difference is less than debounce threshold:
+ *      Interrupt is a bounce — ignored.
+ *
+ * If difference is greater than debounce threshold:
+ *      Interrupt is valid — event bit is set.
+ *
+ * volatile:
+ *
+ *      Tells compiler this variable can change
+ *      unexpectedly (e.g. from ISR context).
+ *      Prevents compiler from caching it in a register.
+ *      Ensures every read goes to actual memory.
  */
-static uint32_t last_press_time = 0;
+static volatile uint32_t last_press_time = 0;
 
 // =====================================================================
 // GPIO Interrupt Service Routine (ISR)
@@ -139,42 +289,159 @@ static uint32_t last_press_time = 0;
 /*
  * IRAM_ATTR:
  *
- * Places ISR inside internal RAM.
+ * Forces this function into internal RAM (IRAM).
  *
- * Important because interrupts must work even when
- * external flash is busy/unavailable.
+ * Why?
+ *
+ * ESP32 stores code in external SPI flash by default.
+ *
+ * During flash operations (NVS write, OTA update):
+ *      Flash becomes temporarily unavailable.
+ *      Code stored in flash cannot execute.
+ *
+ * ISR stored in flash during this time = system crash.
+ *
+ * IRAM_ATTR stores ISR in internal RAM:
+ *      Always accessible.
+ *      Never affected by flash operations.
+ *
+ * Rule:
+ *      Always mark ISR functions with IRAM_ATTR.
  */
 static void IRAM_ATTR gpio_isr_handler(void *arg)
 {
+    // =================================================================
+    // Get Current Tick Count (ISR-Safe Version)
+    // =================================================================
+
     /*
-     * Required by FreeRTOS.
+     * Inside ISR always use:
      *
-     * If ISR wakes a higher priority task,
-     * scheduler may immediately switch to it.
+     *      xTaskGetTickCountFromISR()
+     *
+     * NOT:
+     *
+     *      xTaskGetTickCount()
+     *
+     * Why?
+     *
+     * xTaskGetTickCount() is not ISR-safe.
+     * May read corrupted value if scheduler is mid-update.
+     *
+     * xTaskGetTickCountFromISR() reads atomically.
+     * Always returns correct value from ISR context.
+     */
+    uint32_t now = xTaskGetTickCountFromISR();
+
+    // =================================================================
+    // Software Debounce Check
+    // =================================================================
+
+    /*
+     * Reject bounces before setting event bit.
+     *
+     * If interrupt arrives within 200ms of last valid press:
+     *      This is electrical bouncing.
+     *      Return immediately.
+     *      Event bit is NOT set.
+     *      Task does NOT wake up.
+     *
+     * 200ms debounce window:
+     *      Chosen to be longer than typical bounce duration.
+     *      Most mechanical buttons settle within 5-20ms.
+     *      200ms provides a safe margin.
+     */
+    if (now - last_press_time < pdMS_TO_TICKS(200))
+    {
+        return;  /* bounce — ignore completely */
+    }
+
+    // =================================================================
+    // Update Debounce Timestamp
+    // =================================================================
+
+    /*
+     * Valid interrupt confirmed.
+     * Store current time so next bounce is also rejected.
+     */
+    last_press_time = now;
+
+    // =================================================================
+    // FreeRTOS Context Switch Variable
+    // =================================================================
+
+    /*
+     * Required parameter for all FromISR FreeRTOS APIs.
+     *
+     * xEventGroupSetBitsFromISR() may wake a task that
+     * is waiting for this event bit.
+     *
+     * If that task has higher priority than current running task:
+     *      xHigherPriorityTaskWoken is set to pdTRUE.
+     *
+     * We then pass it to portYIELD_FROM_ISR() to trigger
+     * immediate context switch to that higher-priority task.
+     *
+     * Always initialize to pdFALSE before use.
      */
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
+    // =================================================================
+    // Set Event Bit from ISR
+    // =================================================================
+
     /*
-     * Set event bit from ISR.
-     *
      * IMPORTANT:
      *
-     * Use:
+     * Inside ISR always use:
+     *
      *      xEventGroupSetBitsFromISR()
      *
-     * because normal APIs are not ISR-safe.
+     * NOT:
      *
-     * This sets BUTTON_PRESS_BIT.
+     *      xEventGroupSetBits()
+     *
+     * Why?
+     *
+     * xEventGroupSetBits() is not ISR-safe.
+     * It may internally call non-ISR-safe scheduler functions.
+     *
+     * xEventGroupSetBitsFromISR() is ISR-safe.
+     * It posts a command to the timer daemon task queue
+     * instead of directly modifying the event group.
+     *
+     * This is why timers.h must be included and
+     * configUSE_TIMERS must be enabled in FreeRTOSConfig.h
+     * for event groups to work from ISR.
+     *
+     * Parameters:
+     *
+     *      button_event_group          → event group handle
+     *      BUTTON_PRESS_BIT            → which bit to set
+     *      &xHigherPriorityTaskWoken   → context switch flag
      */
     xEventGroupSetBitsFromISR(button_event_group,
                               BUTTON_PRESS_BIT,
                               &xHigherPriorityTaskWoken);
 
+    // =================================================================
+    // Request Context Switch if Needed
+    // =================================================================
+
     /*
-     * Request context switch if needed.
+     * If setting the event bit woke a higher-priority task,
+     * yield immediately to that task after ISR exits.
      *
-     * If higher priority task woke up,
-     * scheduler immediately switches to it.
+     * Without this:
+     *      System returns to interrupted task.
+     *      Higher-priority task waits until next tick.
+     *      Response delayed by up to 1ms.
+     *
+     * With this:
+     *      System immediately switches to higher-priority task.
+     *      Button response is instant.
+     *
+     * Always call at end of ISR when using FromISR APIs.
      */
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
@@ -183,32 +450,60 @@ static void IRAM_ATTR gpio_isr_handler(void *arg)
 // Button Processing Task
 // =====================================================================
 
+/*
+ * This task:
+ *
+ *      Blocks waiting for BUTTON_PRESS_BIT to be set.
+ *      Wakes when ISR sets the bit.
+ *      Processes the button press.
+ *      Clears the bit automatically (pdTRUE parameter).
+ *      Returns to blocked state.
+ *
+ * CPU usage while blocked:
+ *      Almost zero.
+ *      Scheduler gives CPU to other tasks.
+ */
 void button_task(void *arg)
 {
     while (1)
     {
+        // =============================================================
+        // Wait for Button Press Event Bit
+        // =============================================================
+
         /*
-         * Wait forever until BUTTON_PRESS_BIT is set.
+         * xEventGroupWaitBits():
+         *
+         * Blocks task until specified bits are set.
          *
          * Parameters:
          *
          * button_event_group:
-         *      Event group handle
+         *      Handle of event group to monitor.
          *
          * BUTTON_PRESS_BIT:
-         *      Which bit to wait for
+         *      Which bit(s) to wait for.
+         *      Task unblocks when this bit is set.
          *
          * pdTRUE:
-         *      Clear bit automatically after wakeup
+         *      Clear bits automatically on exit.
+         *      After task wakes, BUTTON_PRESS_BIT is cleared.
+         *      Ready for next press.
+         *      If pdFALSE: bit remains set, must clear manually.
          *
          * pdFALSE:
-         *      Wait for ANY requested bit
+         *      Wait for ANY of the specified bits.
+         *      If pdTRUE: wait for ALL specified bits.
+         *      Here we only have one bit, so pdFALSE is correct.
          *
          * portMAX_DELAY:
-         *      Wait forever
+         *      Wait forever.
+         *      Task stays blocked until bit is set.
          *
-         * Task enters BLOCKED state here and consumes
-         * almost zero CPU.
+         * Returns:
+         *      Value of event bits at time of wakeup.
+         *      Can be used to check WHICH bit woke the task
+         *      when waiting for multiple bits.
          */
         xEventGroupWaitBits(button_event_group,
                             BUTTON_PRESS_BIT,
@@ -217,40 +512,11 @@ void button_task(void *arg)
                             portMAX_DELAY);
 
         /*
-         * Get current RTOS tick count.
+         * Execution reaches here only when BUTTON_PRESS_BIT is set.
+         * Debounce already handled in ISR.
+         * Every wake-up here is a confirmed valid press.
          */
-        uint32_t now = xTaskGetTickCount();
-
-        /*
-         * Software Debounce
-         *
-         * Ignore interrupts occurring within 100ms.
-         */
-        if ((now - last_press_time) > pdMS_TO_TICKS(100))
-        {
-            /*
-             * Optional extra validation.
-             *
-             * Check if button is STILL pressed.
-             *
-             * Since we use pull-up:
-             *
-             * Pressed = LOW = 0
-             */
-            if (gpio_get_level(BUTTON_GPIO) == 0)
-            {
-                printf("VALID BUTTON PRESS\n");
-
-                /*
-                 * Store current time as last valid press.
-                 */
-                last_press_time = now;
-            }
-        }
-        else
-        {
-            printf("BOUNCE IGNORED\n");
-        }
+        printf("Button pressed!\n");
     }
 }
 
@@ -261,53 +527,46 @@ void button_task(void *arg)
 void app_main(void)
 {
     // =================================================================
-    // GPIO Configuration Structure
+    // GPIO Configuration
     // =================================================================
 
-    gpio_config_t io_conf = {
-
+    gpio_config_t io_conf =
+    {
         /*
-         * Select GPIO pin using bit mask.
-         *
-         * 1ULL:
-         *      unsigned long long (64-bit)
-         *
-         * Shift bit to GPIO26 position.
+         * pin_bit_mask:
+         *      64-bit mask selecting GPIO26.
+         *      1ULL ensures 64-bit shift for ESP32's GPIO range.
          */
         .pin_bit_mask = (1ULL << BUTTON_GPIO),
 
         /*
-         * Configure GPIO as INPUT.
+         * mode:
+         *      GPIO_MODE_INPUT — we read from this pin.
          */
         .mode = GPIO_MODE_INPUT,
 
         /*
-         * Enable internal pull-up resistor.
-         *
-         * Default GPIO state becomes HIGH.
+         * pull_up_en:
+         *      Enables internal pull-up resistor.
+         *      GPIO = HIGH when button not pressed (stable).
+         *      GPIO = LOW  when button pressed (stable).
          */
         .pull_up_en = GPIO_PULLUP_ENABLE,
 
         /*
-         * Disable pull-down resistor.
+         * pull_down_en:
+         *      Disabled — we use pull-up, not pull-down.
          */
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
 
         /*
-         * Interrupt Type:
-         *
-         * Trigger interrupt on:
-         *
-         * HIGH -> LOW
-         *
-         * Called:
-         *      Falling Edge
-         *      Negative Edge
+         * intr_type:
+         *      GPIO_INTR_NEGEDGE — trigger on HIGH to LOW.
+         *      Button press pulls GPIO LOW through GND.
          */
         .intr_type = GPIO_INTR_NEGEDGE
     };
 
-    // Apply GPIO configuration
     gpio_config(&io_conf);
 
     // =================================================================
@@ -315,7 +574,19 @@ void app_main(void)
     // =================================================================
 
     /*
-     * Create event group object.
+     * xEventGroupCreate():
+     *
+     * Allocates and initializes a new event group.
+     *
+     * All bits start as 0 (no events pending).
+     *
+     * Returns:
+     *      EventGroupHandle_t → handle to use in all future calls.
+     *      NULL               → creation failed (out of memory).
+     *
+     * IMPORTANT:
+     *      Create event group BEFORE creating task and ISR.
+     *      Both task and ISR need handle to be valid.
      */
     button_event_group = xEventGroupCreate();
 
@@ -323,29 +594,47 @@ void app_main(void)
     // Create Button Task
     // =================================================================
 
-    xTaskCreate(button_task,     // Task function
-                "button_task",   // Task name
-                2048,            // Stack size
-                NULL,            // Parameters
-                10,              // Priority
-                NULL);           // Task handle
+    /*
+     * Task immediately starts and blocks on xEventGroupWaitBits().
+     * Event group must exist before task starts.
+     *
+     * Priority = 10:
+     *      High priority ensures button response is immediate.
+     *      When ISR sets event bit, this task preempts
+     *      any lower-priority tasks instantly.
+     */
+    xTaskCreate(button_task,
+                "button_task",
+                2048,
+                NULL,
+                10,
+                NULL);
 
     // =================================================================
     // Install GPIO ISR Service
     // =================================================================
 
     /*
-     * Installs global GPIO interrupt handler service.
+     * Must be called once before registering any GPIO ISR.
+     * Sets up internal ESP-IDF GPIO interrupt infrastructure.
+     * Parameter 0 = default flags.
      */
     gpio_install_isr_service(0);
 
     // =================================================================
-    // Attach ISR Handler to GPIO
+    // Attach ISR to GPIO Pin
     // =================================================================
 
-    gpio_isr_handler_add(BUTTON_GPIO,      // GPIO number
-                         gpio_isr_handler, // ISR function
-                         NULL);            // ISR argument
+    /*
+     * From this point forward:
+     *      Any button press immediately triggers gpio_isr_handler().
+     *
+     * This is why all resources (event group, task) must be
+     * created before this line.
+     */
+    gpio_isr_handler_add(BUTTON_GPIO,
+                         gpio_isr_handler,
+                         NULL);
 
     printf("Waiting for button press...\n");
 }
