@@ -1,6 +1,7 @@
 /*
  * =====================================================================
- * ESP32 Button Interrupt Example using Binary Semaphore
+ * ESP32 Button Interrupt Example
+ * Binary Semaphore + ISR Debounce
  * =====================================================================
  *
  * This example demonstrates:
@@ -11,7 +12,8 @@
  * 4. ISR (Interrupt Service Routine)
  * 5. Binary semaphore usage
  * 6. ISR -> Task communication
- * 7. Software debounce
+ * 7. Software debounce INSIDE ISR
+ * 8. Using xTaskGetTickCountFromISR()
  *
  * =====================================================================
  * Hardware Connection
@@ -35,20 +37,76 @@
  *      GPIO_INTR_NEGEDGE
  *
  * =====================================================================
- * Why Use Semaphore?
+ * Why Use Binary Semaphore?
  * =====================================================================
  *
  * ISR should execute very quickly.
  *
- * ISR should NOT:
+ * ISR should NOT perform heavy processing.
+ *
+ * Therefore:
+ *
+ * ISR only:
+ *      - validates debounce
+ *      - wakes button task
+ *
+ * Button task performs actual processing.
+ *
+ * =====================================================================
+ * Important ISR Rule
+ * =====================================================================
+ *
+ * Many beginners misunderstand the phrase:
+ *
+ *      "Keep ISR short"
+ *
+ * "Short" does NOT mean:
+ *      - one line only
+ *
+ * "Short" ACTUALLY means:
+ *      - no blocking
+ *      - no waiting
+ *      - no heavy computation
+ *
+ * A simple timestamp comparison is extremely fast.
+ *
+ * Example:
+ *
+ *      now - last_button_press_time
+ *
+ * This is just a few CPU instructions.
+ *
+ * Completely safe inside ISR.
+ *
+ * =====================================================================
+ * The Rule More Precisely
+ * =====================================================================
+ *
+ * ❌ NOT allowed in ISR:
+ *
+ *      - vTaskDelay()
  *      - printf()
  *      - malloc()
- *      - vTaskDelay()
- *      - heavy processing
+ *      - xSemaphoreTake() with delay
+ *      - any blocking/waiting function
+ *      - heavy computation
  *
- * Therefore ISR only wakes the task using semaphore.
+ * ✅ Allowed in ISR:
  *
- * The task performs actual processing.
+ *      - simple math
+ *      - variable read/write
+ *      - comparisons
+ *      - timestamp checks
+ *      - xSemaphoreGiveFromISR()
+ *      - xQueueSendFromISR()
+ *      - return early
+ *
+ * Your instinct to keep ISR short was correct.
+ *
+ * But avoiding even lightweight logic is unnecessary.
+ *
+ * Timestamp debounce inside ISR is a very common and
+ * professional embedded systems technique.
  *
  * =====================================================================
  * Debounce
@@ -56,9 +114,24 @@
  *
  * Mechanical buttons bounce electrically.
  *
- * One physical press may generate multiple interrupts.
+ * One physical press may generate:
  *
- * We solve this using timestamp-based software debounce.
+ *      LOW HIGH LOW HIGH LOW
+ *
+ * within a few milliseconds.
+ *
+ * Without debounce:
+ *
+ * ISR may trigger multiple times.
+ *
+ * We solve this using:
+ *
+ *      timestamp-based software debounce
+ *
+ * Logic:
+ *
+ * If interrupts occur too quickly,
+ * ignore them.
  *
  */
 
@@ -77,7 +150,7 @@
 #define BUTTON_GPIO GPIO_NUM_26
 
 // =====================================================================
-// Semaphore Handle
+// Binary Semaphore Handle
 // =====================================================================
 
 /*
@@ -88,18 +161,18 @@
  * ISR gives semaphore.
  * Task takes semaphore.
  */
-static SemaphoreHandle_t button_semaphore = NULL;
+SemaphoreHandle_t buttonSemaphore = NULL;
 
 // =====================================================================
 // Debounce Variable
 // =====================================================================
 
 /*
- * Stores last valid button press time.
+ * Stores last accepted button interrupt time.
  *
  * Used to ignore bouncing interrupts.
  */
-static uint32_t last_press_time = 0;
+uint32_t last_button_press_time = 0;
 
 // =====================================================================
 // GPIO Interrupt Service Routine (ISR)
@@ -110,40 +183,127 @@ static uint32_t last_press_time = 0;
  *
  * Places ISR inside internal RAM.
  *
- * Important because interrupts must work even when
- * external flash is busy/unavailable.
+ * Important because interrupts must work even
+ * when flash memory is temporarily unavailable.
  */
-static void IRAM_ATTR gpio_isr_handler(void *arg)
+static void IRAM_ATTR button_isr(void *arg)
 {
+    // ================================================================
+    // Get Current RTOS Tick Count
+    // ================================================================
+
     /*
-     * Required by FreeRTOS.
+     * IMPORTANT:
      *
-     * If ISR wakes a higher priority task,
-     * scheduler may immediately switch to it.
+     * Inside ISR use:
+     *
+     *      xTaskGetTickCountFromISR()
+     *
+     * NOT:
+     *
+     *      xTaskGetTickCount()
+     *
+     * because ISR-safe version is required.
+     */
+    uint32_t now = xTaskGetTickCountFromISR();
+
+    // ================================================================
+    // Software Debounce
+    // ================================================================
+
+    /*
+     * If current interrupt occurs too soon
+     * after previous interrupt:
+     *
+     * Ignore it.
+     *
+     * Example:
+     *
+     * Previous interrupt:
+     *      1000ms
+     *
+     * Current interrupt:
+     *      1050ms
+     *
+     * Difference:
+     *      50ms
+     *
+     * Since debounce threshold is 200ms:
+     *
+     * Ignore interrupt.
+     */
+    if (now - last_button_press_time < pdMS_TO_TICKS(200))
+    {
+        /*
+         * Return immediately.
+         *
+         * This interrupt is considered bounce.
+         */
+        return;
+    }
+
+    // ================================================================
+    // Store Current Valid Interrupt Time
+    // ================================================================
+
+    /*
+     * Interrupt passed debounce validation.
+     *
+     * Store current timestamp.
+     */
+    last_button_press_time = now;
+
+    // ================================================================
+    // FreeRTOS Context Switch Helper Variable
+    // ================================================================
+
+    /*
+     * Used by FreeRTOS scheduler.
+     *
+     * If ISR wakes a higher-priority task,
+     * FreeRTOS may immediately switch to it.
+     *
+     * Initially:
+     *
+     *      pdFALSE
+     *
+     * Meaning:
+     *
+     *      "No higher-priority task woke yet."
      */
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
+    // ================================================================
+    // Give Semaphore from ISR
+    // ================================================================
+
     /*
-     * Give semaphore from ISR.
+     * Wake button task using semaphore.
      *
      * IMPORTANT:
      *
      * Use:
+     *
      *      xSemaphoreGiveFromISR()
      *
      * NOT:
+     *
      *      xSemaphoreGive()
      *
      * because normal APIs are not ISR-safe.
      */
-    xSemaphoreGiveFromISR(button_semaphore,
+    xSemaphoreGiveFromISR(buttonSemaphore,
                           &xHigherPriorityTaskWoken);
 
+    // ================================================================
+    // Request Context Switch if Needed
+    // ================================================================
+
     /*
-     * Request context switch if needed.
+     * If ISR woke a higher-priority task,
+     * scheduler may immediately switch to it.
      *
-     * If higher priority task woke up,
-     * scheduler immediately switches to it.
+     * This improves responsiveness.
      */
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
@@ -152,55 +312,28 @@ static void IRAM_ATTR gpio_isr_handler(void *arg)
 // Button Processing Task
 // =====================================================================
 
-void button_task(void *arg)
+void button_task(void *pvParameter)
 {
     while (1)
     {
+        // ============================================================
+        // Wait Forever for Semaphore
+        // ============================================================
+
         /*
-         * Wait forever until semaphore becomes available.
+         * Task enters BLOCKED state here.
          *
-         * Initially semaphore is EMPTY.
+         * CPU usage becomes almost zero.
          *
-         * Task enters BLOCKED state here and consumes
-         * almost zero CPU.
+         * Task wakes only when ISR gives semaphore.
          */
-        if (xSemaphoreTake(button_semaphore, portMAX_DELAY))
+        if (xSemaphoreTake(buttonSemaphore,
+                           portMAX_DELAY) == pdTRUE)
         {
             /*
-             * Get current RTOS tick count.
+             * Valid button press received.
              */
-            uint32_t now = xTaskGetTickCount();
-
-            /*
-             * Software Debounce
-             *
-             * Ignore interrupts occurring within 50ms.
-             */
-            if ((now - last_press_time) > pdMS_TO_TICKS(100))
-            {
-                /*
-                 * Optional extra validation.
-                 *
-                 * Check if button is STILL pressed.
-                 *
-                 * Since we use pull-up:
-                 *
-                 * Pressed = LOW = 0
-                 */
-                if (gpio_get_level(BUTTON_GPIO) == 0)
-                {
-                    printf("VALID BUTTON PRESS\n");
-
-                    /*
-                     * Store current time as last valid press.
-                     */
-                    last_press_time = now;
-                }
-            }
-            else
-            {
-                printf("BOUNCE IGNORED\n");
-            }
+            printf("Button pressed!\n");
         }
     }
 }
@@ -209,23 +342,30 @@ void button_task(void *arg)
 // Main Application
 // =====================================================================
 
-void app_main(void)
+void app_main()
 {
     // =================================================================
     // GPIO Configuration Structure
     // =================================================================
 
-    gpio_config_t io_conf = {
-
+    gpio_config_t io_conf =
+    {
         /*
-         * Select GPIO pin using bit mask.
+         * Interrupt Type:
          *
-         * 1ULL:
-         *      unsigned long long (64-bit)
+         * GPIO_INTR_NEGEDGE
          *
-         * Shift bit to GPIO26 position.
+         * Trigger interrupt on:
+         *
+         * HIGH -> LOW transition
+         *
+         * Since pull-up is enabled:
+         *
+         * Button press causes:
+         *
+         * HIGH -> LOW
          */
-        .pin_bit_mask = (1ULL << BUTTON_GPIO),
+        .intr_type = GPIO_INTR_NEGEDGE,
 
         /*
          * Configure GPIO as INPUT.
@@ -233,29 +373,23 @@ void app_main(void)
         .mode = GPIO_MODE_INPUT,
 
         /*
+         * Select GPIO pin using bit mask.
+         *
+         * Shift bit to GPIO26 position.
+         */
+        .pin_bit_mask = (1ULL << BUTTON_GPIO),
+
+        /*
+         * Disable internal pull-down resistor.
+         */
+        .pull_down_en = 0,
+
+        /*
          * Enable internal pull-up resistor.
          *
          * Default GPIO state becomes HIGH.
          */
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-
-        /*
-         * Disable pull-down resistor.
-         */
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-
-        /*
-         * Interrupt Type:
-         *
-         * Trigger interrupt on:
-         *
-         * HIGH -> LOW
-         *
-         * Called:
-         *      Falling Edge
-         *      Negative Edge
-         */
-        .intr_type = GPIO_INTR_NEGEDGE
+        .pull_up_en = 1
     };
 
     // Apply GPIO configuration
@@ -268,9 +402,9 @@ void app_main(void)
     /*
      * Initially semaphore is EMPTY.
      *
-     * Task will block until ISR gives semaphore.
+     * Task blocks until ISR gives semaphore.
      */
-    button_semaphore = xSemaphoreCreateBinary();
+    buttonSemaphore = xSemaphoreCreateBinary();
 
     // =================================================================
     // Create Button Task
@@ -280,7 +414,7 @@ void app_main(void)
                 "button_task",   // Task name
                 2048,            // Stack size
                 NULL,            // Parameters
-                10,              // Priority
+                5,               // Priority
                 NULL);           // Task handle
 
     // =================================================================
@@ -288,7 +422,7 @@ void app_main(void)
     // =================================================================
 
     /*
-     * Installs global GPIO interrupt handler service.
+     * Installs global GPIO interrupt service.
      */
     gpio_install_isr_service(0);
 
@@ -296,9 +430,9 @@ void app_main(void)
     // Attach ISR Handler to GPIO
     // =================================================================
 
-    gpio_isr_handler_add(BUTTON_GPIO,   // GPIO number
-                         gpio_isr_handler, // ISR function
-                         NULL);            // ISR argument
+    gpio_isr_handler_add(BUTTON_GPIO, // GPIO number
+                         button_isr,  // ISR function
+                         NULL);       // ISR argument
 
     printf("Waiting for button press...\n");
 }
